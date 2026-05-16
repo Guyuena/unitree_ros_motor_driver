@@ -1,0 +1,11 @@
+string name
+uint8 mode
+int32 temp
+int32 merror
+float32 tau
+float32 dq
+float32 q
+bool correct
+int32 foot_force
+float32 lw
+int32 acc
