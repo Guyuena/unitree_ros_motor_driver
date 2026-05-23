@@ -31,7 +31,7 @@ motor_driver_ws\src\motor_driver\config\motor_config.yaml
  ros2 topic pub -1 /motor_cmd motor_driver/msg/MotorControl "
 motor_control:
 - name: 'J_arm_r_01'
-  mode: 1
+  mode: 10
   q: 0.0
   dq: 0.0
   tau: 0.08
