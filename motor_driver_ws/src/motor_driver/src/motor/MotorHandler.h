@@ -35,7 +35,12 @@ public:
 
     void sendRecv()
     {
+        rclcpp::Time start = node->now();
         serial_.sendRecv(&cmd_, &data_);
+        rclcpp::Time end = node->now();
+        rclcpp::Duration duration = end - start;
+        RCLCPP_INFO(node->get_logger(), 
+                    "sendRecv cost: %.3f ms", duration.seconds() * 1000.0);
     }
 
     std::string name_;

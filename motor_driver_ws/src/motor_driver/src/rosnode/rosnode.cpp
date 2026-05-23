@@ -113,6 +113,14 @@ private:
             newMsg.motors.push_back(ctrl);
         }
 
+
+        newMsg.recv_time = this->now();
+
+        // 打印接收时间（可选）
+        RCLCPP_INFO(this->get_logger(), "[Recv] %s command received at stamp: %.3f",
+                    msg->motor_control[0].name.c_str(),
+                    newMsg.recv_time.seconds());
+
         {
             std::lock_guard<std::mutex> lock(mMutex_);
             // 放入 消息队列 (mMsgQueue_) 待发送
@@ -130,6 +138,20 @@ private:
                 // "消息队列" 不空，取出队首 msg
                 msg = mMsgQueue_.front();
                 mMsgQueue_.pop_front();
+
+                if(msg.type == MotorMoveControl){
+                        rclcpp::Time now = this->now();
+                        rclcpp::Duration delay = now - msg.recv_time;
+                        RCLCPP_INFO(this->get_logger(),
+                                    "[Send] Command for motor(s) sent after %.3f ms (recv: %.3f, send: %.3f)",
+                                    delay.seconds() * 1000.0,
+                                    msg.recv_time.seconds(),
+                                    now.seconds());
+                }
+
+
+
+
             } else {
                 // 队列空，发送同步帧
                 // 如果队列空，则从 "消息池" 取一个空消息，作为 同步帧 (
@@ -215,12 +237,26 @@ int main(int argc, char **argv)
 // ros2 launch motor_driver a1_motor.launch.py
 // ros2 interface show motor_driver/msg/MotorControl
 
-//  ros2 topic pub -1 /motor_cmd motor_driver/msg/MotorControl "
+// ros2 topic pub -1 /motor_cmd motor_driver/msg/MotorControl "
 // motor_control:
 // - name: 'J_arm_r_01'
 //   mode: 1
 //   q: 0.0
 //   dq: 0.0
-//   tau: 0.08
+//   tau: 0.05
 //   kp: 0.0
+//   kd: 0.0
+// "
+//  ros2 topic pub -r 100 /motor_cmd motor_driver/msg/MotorControl "
+// motor_control:
+// - name: 'J_arm_r_01'
+//   mode: 1
+//   q: 0.0
+//   dq: 0.0
+//   tau: 0.07
+//   kp: 0.0
+//   kd: 0.0
+// "  kp: 0.0
   
+
+// ros2 interface show motor_driver/msg/MotorControl

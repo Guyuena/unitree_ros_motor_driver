@@ -31,4 +31,5 @@ struct Message
     size_t capacity;     // 缓冲大小
     size_t usedBytes;    // 已使用字节数
     std::vector<MotorCtrl> motors;
+    rclcpp::Time recv_time;           // ✅ 新增：接收时间戳
 };
