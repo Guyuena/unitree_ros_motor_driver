@@ -8,6 +8,7 @@
 #include "../motor/MotorHandler.h"
 #include "motor_driver/msg/motor_control.hpp"
 #include "motor_driver/msg/motor_state.hpp"
+#include "motor_driver/msg/joint_cmd.hpp"
 #include "../common/common.h"
 
 // ================================================================
@@ -111,7 +112,7 @@ public:
         }
 
         // ---------- 3. ROS2 订阅与发布 ----------
-        motor_cmd_sub_ = this->create_subscription<motor_driver::msg::MotorControl>(
+        motor_cmd_sub_ = this->create_subscription<motor_driver::msg::JointCmd>(
             "motor_cmd", 10,
             std::bind(&MultiMotorNode::MotorCmdCb, this, std::placeholders::_1));
 
@@ -126,31 +127,30 @@ public:
     ~MultiMotorNode() = default;
 
 private:
-    // ---------- 订阅回调：更新命令槽，持久化 mode ----------
-    // 模式持久化规则：ctrl.mode > 0 时更新槽内 mode，
-    // ctrl.mode == 0 时保持槽内已有 mode 不变。
-    // 避免因 ROS2 msg 未填字段默认 0 而误将电机切出 FOC。
-    void MotorCmdCb(const motor_driver::msg::MotorControl::SharedPtr msg)
+    // ---------- 订阅回调：JointCmd → 命令槽（kp=kd=0 纯力控模式）----------
+    // JointCmd 无 mode 字段，不修改槽内 mode，保持持久化值（默认 FOC）。
+    // kp=0, kd=0 即纯力控模式：torques[i]→tau, positions[i]→q。
+    void MotorCmdCb(const motor_driver::msg::JointCmd::SharedPtr msg)
     {
         uint64_t seq = recv_count_.fetch_add(1) + 1;
-        for (const auto &ctrl : msg->motor_control) {
-            auto it = motor_name_to_idx_.find(ctrl.name);
+        size_t n = msg->joint_names.size();
+        for (size_t i = 0; i < n; i++) {
+            auto it = motor_name_to_idx_.find(msg->joint_names[i]);
             if (it == motor_name_to_idx_.end())
                 continue;
 
             auto& slot = cmd_slots_[it->second];
-            slot.kp  = ctrl.kp;
-            slot.kd  = ctrl.kd;
-            slot.q   = ctrl.q;
-            slot.dq  = ctrl.dq;
-            slot.tau = ctrl.tau;
-            // 持久化 mode：仅非零时才更新，防止默认 0 覆盖 FOC
-            if (ctrl.mode != 0) {
-                slot.mode = ctrl.mode;
-            }
+            // kp=0, kd=0 进入纯力控模式
+            slot.kp  = 0.0f;
+            slot.kd  = 0.0f;
+            slot.dq  = 0.0f;
+            slot.tau = (i < msg->torques.size())   ? static_cast<float>(msg->torques[i])   : 0.0f;
+            slot.q = 0;
+            // slot.q   = (i < msg->positions.size()) ? static_cast<float>(msg->positions[i]) : 0.0f;
+            // 不修改 slot.mode，保持持久化值
             slot.stamp = this->now();
         }
-        RCLCPP_DEBUG(this->get_logger(), "Recv seq=%lu", seq);
+        RCLCPP_DEBUG(this->get_logger(), "Recv JointCmd seq=%lu, joints=%zu", seq, n);
     }
 
     // ---------- 状态发布定时器（10ms = 100Hz） ----------
@@ -233,7 +233,7 @@ private:
     std::map<std::string, size_t> motor_name_to_idx_;
 
     // ROS2 通信
-    rclcpp::Subscription<motor_driver::msg::MotorControl>::SharedPtr motor_cmd_sub_;
+    rclcpp::Subscription<motor_driver::msg::JointCmd>::SharedPtr motor_cmd_sub_;
     rclcpp::Publisher<motor_driver::msg::MotorState>::SharedPtr motor_state_pub_;
     rclcpp::TimerBase::SharedPtr state_timer_;
 
@@ -250,13 +250,13 @@ int main(int argc, char **argv)
 }
 
 
-// ros2 topic pub -r 100 /motor_cmd motor_driver/msg/MotorControl "
-// motor_control:
-// - name: 'J_arm_r_01'
-//   mode: 10
-//   q: 0.0
-//   dq: 0.0
-//   tau: 0.1
-//   kp: 0.0
-//   kd: 0.0
+// ros2 topic pub -r 100 /motor_cmd motor_driver/msg/JointCmd "
+// header:
+//   stamp: {sec: 0, nanosec: 0}
+//   frame_id: ''
+// joint_names: ['J_arm_r_01']
+// torques: [0.1]
+// positions: [0.0]
 // "
+// 注意：kp=kd=0（纯力控模式），mode 保持持久化值（默认 FOC=10）
+// positions 可选（缺则填0），torques 可选（缺则填0）

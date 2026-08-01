@@ -33,6 +33,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/MotorControlObject.msg"
   "msg/MotorState.msg"
   "msg/MotorStateObject.msg"
+  "msg/JointCmd.msg"
   DEPENDENCIES std_msgs
 )
 
