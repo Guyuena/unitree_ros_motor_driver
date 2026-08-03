@@ -45,8 +45,8 @@ struct SerialGroup {
     std::thread thread;
     std::atomic<bool> running{true};
 
-    SerialGroup(const std::string& port) : port_name(port) {
-        serial = std::make_shared<SerialPort>(port_name);
+    SerialGroup(const std::string& port, uint32_t baudrate = 4800000) : port_name(port) {
+        serial = std::make_shared<SerialPort>(port_name, 16, baudrate);
     }
 
     ~SerialGroup() {

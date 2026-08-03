@@ -44,6 +44,13 @@ motor_control:
 
 
 
+```bash
+# 1. 确认消息类型
+ros2 interface show motor_driver/msg/JointCmd
+```
+
+
+
 
 
 
