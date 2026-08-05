@@ -5,9 +5,7 @@
 #include <thread>
 #include <chrono>
 #include <atomic>
-#include <condition_variable>
 #include "../motor/MotorHandler.h"
-#include "motor_driver/msg/motor_control.hpp"
 #include "motor_driver/msg/motor_state.hpp"
 #include "motor_driver/msg/joint_cmd.hpp"
 #include "../common/common.h"
@@ -45,8 +43,8 @@ struct SerialGroup {
     std::thread thread;
     std::atomic<bool> running{true};
 
-    SerialGroup(const std::string& port, uint32_t baudrate = 4800000) : port_name(port) {
-        serial = std::make_shared<SerialPort>(port_name, 16, baudrate);
+    SerialGroup(const std::string& port) : port_name(port) {
+        serial = std::make_shared<SerialPort>(port_name);
     }
 
     ~SerialGroup() {
@@ -130,35 +128,33 @@ public:
 private:
     // ---------- 订阅回调：JointCmd → 命令槽（kp=kd=0 纯力控模式）----------
     // JointCmd 无 mode 字段，不修改槽内 mode，保持持久化值（默认 FOC）。
-    // kp=0, kd=0 即纯力控模式：torques[i]→tau, positions[i]→q。
+    // kp=0, kd=0 即纯力控模式：torques[i]→tau。
     void MotorCmdCb(const motor_driver::msg::JointCmd::SharedPtr msg)
     {
         uint64_t seq = recv_count_.fetch_add(1) + 1;
         size_t n = msg->joint_names.size();
+        RCLCPP_INFO(this->get_logger(), "Recv JointCmd seq=%lu, joints=%zu", seq, n);
+
         for (size_t i = 0; i < n; i++) {
-            auto it = motor_name_to_idx_.find(msg->joint_names[i]);
-            if (it == motor_name_to_idx_.end())
+            const auto& name = msg->joint_names[i];
+            float tau = (i < msg->torques.size())   ? static_cast<float>(msg->torques[i])   : 0.0f;
+
+            auto it = motor_name_to_idx_.find(name);
+            if (it == motor_name_to_idx_.end()) {
+                RCLCPP_WARN(this->get_logger(), "JointCmd unknown motor: '%s'", name.c_str());
                 continue;
+            }
 
             auto& slot = cmd_slots_[it->second];
-            // kp=0, kd=0 进入纯力控模式
             slot.kp  = 0.0f;
             slot.kd  = 0.0f;
             slot.dq  = 0.0f;
-            slot.tau = (i < msg->torques.size())   ? static_cast<float>(msg->torques[i])   : 0.0f;
-            slot.q = 0;
-            // slot.q   = (i < msg->positions.size()) ? static_cast<float>(msg->positions[i]) : 0.0f;
-            // 不修改 slot.mode，保持持久化值
+            slot.q   = 0.0f;
+            slot.tau = tau;
             slot.stamp = this->now();
+
+            RCLCPP_INFO(this->get_logger(), "JointCmd -> motor[%s] tau=%.4f", name.c_str(), tau);
         }
-        // 唤醒所有通信线程：新命令到达，立即处理
-        // mutex 保护 version 递增以关闭 wait_for 竞争窗口
-        {
-            std::lock_guard<std::mutex> lock(wake_mutex_);
-            cmd_slot_version_.fetch_add(1, std::memory_order_release);
-        }
-        wake_cv_.notify_all();
-        RCLCPP_DEBUG(this->get_logger(), "Recv JointCmd seq=%lu, joints=%zu", seq, n);
     }
 
     // ---------- 状态发布定时器（10ms = 100Hz） ----------
@@ -181,16 +177,15 @@ private:
         motor_state_pub_->publish(state_msg);
     }
 
-    // ---------- 通信线程：事件驱动 + 心跳保活（5ms）----------
-    // 收到新命令 → cv 立即唤醒 → 微秒级响应
-    // 无命令空闲 → wait_for 5ms 超时 → 心跳维持电机 FOC 模式
+    // ---------- 通信线程：每个串口独立运行（200Hz 固定基时序） ----------
     void CommunicationThread(std::shared_ptr<SerialGroup> group)
     {
-        constexpr auto heartbeat = std::chrono::microseconds(5000);  // 心跳周期 5ms
-        uint64_t last_version = 0;
+        constexpr auto period = std::chrono::microseconds(5000);  // 5ms ≡ 200Hz
+        auto base = std::chrono::steady_clock::now();
+        uint64_t cycle = 0;
 
         while (rclcpp::ok() && group->running) {
-            // 1. 从命令槽更新该组所有电机的控制参数（无锁）
+            // 1. 从命令槽更新该组所有电机的控制参数（无锁，每周期执行）
             for (auto& motor : group->motors) {
                 auto idx_it = motor_name_to_idx_.find(motor->name_);
                 if (idx_it == motor_name_to_idx_.end())
@@ -224,12 +219,10 @@ private:
                 }
             }
 
-            // 3. 事件驱动等待：有命令立即返回，无命令等 5ms 心跳
-            std::unique_lock<std::mutex> lock(wake_mutex_);
-            wake_cv_.wait_for(lock, heartbeat, [&]() {
-                return cmd_slot_version_.load(std::memory_order_acquire) != last_version;
-            });
-            last_version = cmd_slot_version_.load(std::memory_order_acquire);
+            // 3. 固定基时序：精确 5ms，不累积漂移
+            cycle++;
+            auto next = base + period * cycle;
+            std::this_thread::sleep_until(next);
         }
     }
 
@@ -249,11 +242,6 @@ private:
     rclcpp::TimerBase::SharedPtr state_timer_;
 
     std::atomic<uint64_t> recv_count_{0};
-
-    // 零延时唤醒：回调写入命令槽后通过 cv 立即唤醒通信线程
-    std::mutex wake_mutex_;
-    std::condition_variable wake_cv_;
-    std::atomic<uint64_t> cmd_slot_version_{0};
 };
 
 int main(int argc, char **argv)
@@ -274,5 +262,4 @@ int main(int argc, char **argv)
 // torques: [0.1]
 // positions: [0.0]
 // "
-// 注意：kp=kd=0（纯力控模式），mode 保持持久化值（默认 FOC=10）
-// positions 可选（缺则填0），torques 可选（缺则填0）
+// 注意：kp=kd=0（纯力控模式），mode 保持持久化值（默认 FOC）
