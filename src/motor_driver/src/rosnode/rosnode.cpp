@@ -16,7 +16,7 @@
 // ================================================================
 struct CommandSlot {
     float kp{0}, kd{0}, q{0}, dq{0}, tau{0};
-    uint8_t mode{0};
+    uint8_t mode{10};   // FOC 模式（A1 电机 firmware code=10），避免 0=BRAKE 误刹
     rclcpp::Time stamp;
 };
 
@@ -226,29 +226,35 @@ private:
                 motor->updateCommand(slot.kp, slot.kd, slot.q, slot.dq, slot.tau, slot.mode);
             }
 
-            // 2. 逐个电机收发
-            for (auto& motor : group->motors) {
-                bool ok = group->serial->sendRecv(&motor->cmd_, &motor->data_);
+            // 2. 逐个电机收发（捕获串口异常防止进程崩溃）
+            try {
+                for (auto& motor : group->motors) {
+                    bool ok = group->serial->sendRecv(&motor->cmd_, &motor->data_);
 
-                auto idx_it = motor_name_to_idx_.find(motor->name_);
-                if (idx_it == motor_name_to_idx_.end())
-                    continue;
+                    auto idx_it = motor_name_to_idx_.find(motor->name_);
+                    if (idx_it == motor_name_to_idx_.end())
+                        continue;
 
-                if (ok && motor->data_.correct) {
-                    // 使用 MotorHandler::getOutputState() 做反向换算
-                    auto out = motor->getOutputState();
-                    auto& state = state_slots_[idx_it->second];
-                    state.mode    = out.mode;
-                    state.q       = out.q;
-                    state.dq      = out.dq;
-                    state.tau     = out.tau;
-                    state.temp    = out.temp;
-                    state.merror  = out.merror;
-                    state.correct = out.correct;
-                } else {
-                    RCLCPP_DEBUG(this->get_logger(), "%s sendRecv fail (ok=%d correct=%d)",
-                                 motor->name_.c_str(), ok, motor->data_.correct);
+                    if (ok && motor->data_.correct) {
+                        // 使用 MotorHandler::getOutputState() 做反向换算
+                        auto out = motor->getOutputState();
+                        auto& state = state_slots_[idx_it->second];
+                        state.mode    = out.mode;
+                        state.q       = out.q;
+                        state.dq      = out.dq;
+                        state.tau     = out.tau;
+                        state.temp    = out.temp;
+                        state.merror  = out.merror;
+                        state.correct = out.correct;
+                    } else {
+                        RCLCPP_DEBUG(this->get_logger(), "%s sendRecv fail (ok=%d correct=%d)",
+                                     motor->name_.c_str(), ok, motor->data_.correct);
+                    }
                 }
+            } catch (const std::exception& e) {
+                RCLCPP_ERROR(this->get_logger(), "%s serial exception: %s, pausing 100ms",
+                             group->port_name.c_str(), e.what());
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
             }
 
             // 3. 固定基时序
