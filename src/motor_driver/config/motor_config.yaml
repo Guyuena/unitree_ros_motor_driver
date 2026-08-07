@@ -2,24 +2,24 @@
   ros__parameters:
     type: "V1.0"
     motor_list: [
-      "J_arm_r_01", 
-      # "J_arm_r_02", 
+      "J_arm_r_01",
+      # "J_arm_r_02",
       # "J_arm_r_03"
       ]
-    
+
     J_arm_r_01:
       ttyUSB: "/dev/ttyUSB0"
       channleID: 1
       joint_id: 0
       model: "UNITREE_A1"
-    
+
     J_arm_r_02:
       ttyUSB: "/dev/ttyACM0"
       channleID: 2
       joint_id: 2
       model: "UNITREE_A1"
-    
-    J_arm_r_03:  
+
+    J_arm_r_03:
       ttyUSB: "/dev/ttyACM0"
       channleID: 3
       joint_id: 3

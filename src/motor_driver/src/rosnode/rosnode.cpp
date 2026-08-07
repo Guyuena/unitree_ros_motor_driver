@@ -6,15 +6,13 @@
 #include <chrono>
 #include <atomic>
 #include "../motor/MotorHandler.h"
-#include "motor_driver/msg/motor_state.hpp"
 #include "motor_driver/msg/joint_cmd.hpp"
-#include "../common/common.h"
+#include "motor_driver/msg/motor_state.hpp"
+#include <sensor_msgs/msg/joint_state.hpp>
+
 
 // ================================================================
 // 命令槽：订阅线程写入，通信线程每周期无锁读取
-// 值按字段自然地持久化——不下发新命令时电机维持上一帧指令。
-// 对齐的 float/int32 在 x86_64 上是天然的原子写入，
-// 偶尔跨周期读到部分更新的值对电机控制无害（200Hz 更新率）。
 // ================================================================
 struct CommandSlot {
     float kp{0}, kd{0}, q{0}, dq{0}, tau{0};
@@ -34,7 +32,7 @@ struct StateSlot {
 };
 
 // ================================================================
-// 一组串口上的电机集合（含批量通信缓冲）
+// 一组串口上的电机集合
 // ================================================================
 struct SerialGroup {
     std::string port_name;
@@ -71,7 +69,6 @@ public:
         };
         std::map<std::string, MotorConfig> motor_configs;
 
-        // 预分配命令/状态槽（固定索引，避免运行时 map 查找）
         cmd_slots_.resize(motor_list_.size());
         state_slots_.resize(motor_list_.size());
         for (size_t i = 0; i < motor_list_.size(); i++) {
@@ -79,9 +76,9 @@ public:
         }
 
         for (const auto &name : motor_list_) {
-            this->declare_parameter<std::string>(name + ".ttyUSB", "/dev/ttyUSB");
+            this->declare_parameter<std::string>(name + ".ttyUSB", "/dev/ttyUSB0");
             this->declare_parameter<int>(name + ".joint_id", 0);
-            this->declare_parameter<std::string>(name + ".model", "UNKNOWN");
+            this->declare_parameter<std::string>(name + ".model", "A1");
 
             std::string tty = this->get_parameter(name + ".ttyUSB").as_string();
             int joint_id = this->get_parameter(name + ".joint_id").as_int();
@@ -105,7 +102,6 @@ public:
                 group->motors.push_back(motor);
                 motors_[name] = motor;
             }
-            // 启动该串口的独立通信线程
             group->thread = std::thread(&MultiMotorNode::CommunicationThread, this, group);
             serial_groups_.push_back(group);
         }
@@ -115,6 +111,11 @@ public:
             "motor_cmd", 10,
             std::bind(&MultiMotorNode::MotorCmdCb, this, std::placeholders::_1));
 
+        // 标准状态：给运控/状态估计/RViz
+        joint_state_pub_ = this->create_publisher<sensor_msgs::msg::JointState>(
+            "joint_states", 10);
+
+        // 诊断状态：给调试/监控（含 mode/temp/merror/correct）
         motor_state_pub_ = this->create_publisher<motor_driver::msg::MotorState>(
             "motor_state", 10);
 
@@ -126,43 +127,71 @@ public:
     ~MultiMotorNode() = default;
 
 private:
-    // ---------- 订阅回调：JointCmd → 命令槽（kp=kd=0 纯力控模式）----------
-    // JointCmd 无 mode 字段，不修改槽内 mode，保持持久化值（默认 FOC）。
-    // kp=0, kd=0 即纯力控模式：torques[i]→tau。
+    // ================================================================
+    // 【核心修改】JointCmd → 命令槽
+    // joint_names[i] 对应 torques[i] 和 positions[i]
+    // 纯力控：kp=0, kd=0, dq=0, mode=0(保持FOC)
+    // ================================================================
     void MotorCmdCb(const motor_driver::msg::JointCmd::SharedPtr msg)
     {
         uint64_t seq = recv_count_.fetch_add(1) + 1;
-        size_t n = msg->joint_names.size();
-        RCLCPP_INFO(this->get_logger(), "Recv JointCmd seq=%lu, joints=%zu", seq, n);
+        size_t n  = msg->joint_names.size();
+        size_t nt = msg->torques.size();
+        size_t np = msg->positions.size();
+
+        if (nt != n || np != n) {
+            RCLCPP_WARN(this->get_logger(),
+                        "JointCmd size mismatch: names=%zu, torques=%zu, positions=%zu",
+                        n, nt, np);
+        }
 
         for (size_t i = 0; i < n; i++) {
             const auto& name = msg->joint_names[i];
-            float tau = (i < msg->torques.size())   ? static_cast<float>(msg->torques[i])   : 0.0f;
+            float tau = (i < nt) ? static_cast<float>(msg->torques[i])   : 0.0f;
+            float q   = (i < np) ? static_cast<float>(msg->positions[i]) : 0.0f;
 
             auto it = motor_name_to_idx_.find(name);
             if (it == motor_name_to_idx_.end()) {
-                RCLCPP_WARN(this->get_logger(), "JointCmd unknown motor: '%s'", name.c_str());
+                RCLCPP_WARN_ONCE(this->get_logger(),
+                                 "JointCmd unknown motor: '%s'", name.c_str());
                 continue;
             }
 
             auto& slot = cmd_slots_[it->second];
-            slot.kp  = 0.0f;
-            slot.kd  = 0.0f;
-            slot.dq  = 0.0f;
-            slot.q   = 0.0f;
-            slot.tau = tau;
+            slot.kp  = 0.0f;      // 纯力控
+            slot.kd  = 0.0f;      // 纯力控
+            slot.dq  = 0.0f;      // 无速度前馈
+            slot.q   = q;         // positions → q（kp=0 时不影响输出）
+            slot.tau = tau;       // torques → tau
+            slot.mode = 0;        // 0 = 保持当前 FOC 模式（MotorHandler 里防覆盖）
             slot.stamp = this->now();
 
-            RCLCPP_INFO(this->get_logger(), "JointCmd -> motor[%s] tau=%.4f", name.c_str(), tau);
+            RCLCPP_DEBUG(this->get_logger(), "Cmd -> %s tau=%.4f q=%.4f", name.c_str(), tau, q);
         }
+        RCLCPP_DEBUG(this->get_logger(), "Recv JointCmd seq=%lu, joints=%zu", seq, n);
     }
 
-    // ---------- 状态发布定时器（10ms = 100Hz） ----------
+    // ---------- 状态发布定时器（10ms = 100Hz）：同时发两个话题 ----------
     void PublishStateCb()
     {
-        motor_driver::msg::MotorState state_msg;
+        // 1. 标准 sensor_msgs/JointState
+        sensor_msgs::msg::JointState js;
+        js.header.stamp = this->now();
+        js.header.frame_id = "";
+
+        // 2. 诊断 motor_driver/MotorState
+        motor_driver::msg::MotorState diag;
+
         for (size_t i = 0; i < motor_list_.size(); i++) {
             const auto& slot = state_slots_[i];
+
+            // --- JointState ---
+            js.name.push_back(motor_list_[i]);
+            js.position.push_back(static_cast<double>(slot.q));
+            js.velocity.push_back(static_cast<double>(slot.dq));
+            js.effort.push_back(static_cast<double>(slot.tau));
+
+            // --- MotorState（诊断）---
             motor_driver::msg::MotorStateObject obj;
             obj.name    = motor_list_[i];
             obj.mode    = slot.mode;
@@ -172,12 +201,14 @@ private:
             obj.temp    = slot.temp;
             obj.merror  = slot.merror;
             obj.correct = slot.correct;
-            state_msg.motor_state.push_back(obj);
+            diag.motor_state.push_back(obj);
         }
-        motor_state_pub_->publish(state_msg);
+
+        joint_state_pub_->publish(js);
+        motor_state_pub_->publish(diag);
     }
 
-    // ---------- 通信线程：每个串口独立运行（200Hz 固定基时序） ----------
+    // ---------- 通信线程（200Hz 固定基时序） ----------
     void CommunicationThread(std::shared_ptr<SerialGroup> group)
     {
         constexpr auto period = std::chrono::microseconds(5000);  // 5ms ≡ 200Hz
@@ -185,7 +216,7 @@ private:
         uint64_t cycle = 0;
 
         while (rclcpp::ok() && group->running) {
-            // 1. 从命令槽更新该组所有电机的控制参数（无锁，每周期执行）
+            // 1. 从命令槽更新电机控制参数
             for (auto& motor : group->motors) {
                 auto idx_it = motor_name_to_idx_.find(motor->name_);
                 if (idx_it == motor_name_to_idx_.end())
@@ -195,7 +226,7 @@ private:
                 motor->updateCommand(slot.kp, slot.kd, slot.q, slot.dq, slot.tau, slot.mode);
             }
 
-            // 2. 逐个电机收发（RS485 半双工，每个电机独立 sendRecv）
+            // 2. 逐个电机收发
             for (auto& motor : group->motors) {
                 bool ok = group->serial->sendRecv(&motor->cmd_, &motor->data_);
 
@@ -203,23 +234,24 @@ private:
                 if (idx_it == motor_name_to_idx_.end())
                     continue;
 
-                // 仅在通信成功且数据校验通过时更新状态，否则保持上一帧有效值
                 if (ok && motor->data_.correct) {
+                    // 使用 MotorHandler::getOutputState() 做反向换算
+                    auto out = motor->getOutputState();
                     auto& state = state_slots_[idx_it->second];
-                    state.mode    = motor->data_.mode;
-                    state.q       = motor->data_.q;       // SDK 直接返回输出端弧度
-                    state.dq      = motor->data_.dq;      // SDK 直接返回输出端 rad/s
-                    state.tau     = motor->data_.tau;     // SDK 直接返回输出端 Nm
-                    state.temp    = motor->data_.temp;
-                    state.merror  = motor->data_.merror;
-                    state.correct = motor->data_.correct;
+                    state.mode    = out.mode;
+                    state.q       = out.q;
+                    state.dq      = out.dq;
+                    state.tau     = out.tau;
+                    state.temp    = out.temp;
+                    state.merror  = out.merror;
+                    state.correct = out.correct;
                 } else {
                     RCLCPP_DEBUG(this->get_logger(), "%s sendRecv fail (ok=%d correct=%d)",
                                  motor->name_.c_str(), ok, motor->data_.correct);
                 }
             }
 
-            // 3. 固定基时序：精确 5ms，不累积漂移
+            // 3. 固定基时序
             cycle++;
             auto next = base + period * cycle;
             std::this_thread::sleep_until(next);
@@ -231,14 +263,15 @@ private:
     std::map<std::string, std::shared_ptr<MotorHandler>> motors_;
     std::vector<std::shared_ptr<SerialGroup>> serial_groups_;
 
-    // 无锁数据通道（固定索引，无原子变量，每周期全量读取）
     std::vector<CommandSlot> cmd_slots_;
     std::vector<StateSlot>   state_slots_;
     std::map<std::string, size_t> motor_name_to_idx_;
 
-    // ROS2 通信
     rclcpp::Subscription<motor_driver::msg::JointCmd>::SharedPtr motor_cmd_sub_;
+    // 诊断 MotorState（给调试/监控）
     rclcpp::Publisher<motor_driver::msg::MotorState>::SharedPtr motor_state_pub_;
+    // 标准 JointState（给运控/状态估计）
+    rclcpp::Publisher<sensor_msgs::msg::JointState>::SharedPtr joint_state_pub_;   // <-- 补上这个
     rclcpp::TimerBase::SharedPtr state_timer_;
 
     std::atomic<uint64_t> recv_count_{0};
@@ -253,13 +286,3 @@ int main(int argc, char **argv)
     return 0;
 }
 
-
-// ros2 topic pub -r 100 /motor_cmd motor_driver/msg/JointCmd "
-// header:
-//   stamp: {sec: 0, nanosec: 0}
-//   frame_id: ''
-// joint_names: ['J_arm_r_01']
-// torques: [0.1]
-// positions: [0.0]
-// "
-// 注意：kp=kd=0（纯力控模式），mode 保持持久化值（默认 FOC）

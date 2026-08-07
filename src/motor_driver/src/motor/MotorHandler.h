@@ -9,14 +9,23 @@
 
 #define PI 3.1415926f
 
-// SDK 的 MotorCmd 字段
-//   tau: 输出端 Nm
-//   dq:  输出端 rad/s
-//   q:   输出端 rad
-//   kp:  输出端刚度系数
-//   kd:  输出端阻尼系数
-// SDK 内部通过 get_motor_send_data() 调用 queryGearRatio()
-
+// ================================================================
+// 扩展：包含完整反馈字段，rosnode 不再裸访 data_
+// ================================================================
+// struct OutputState {
+//     uint8_t mode{0};
+//     float q{0.0f}, dq{0.0f}, tau{0.0f};
+//     int16_t temp{0};
+//     uint16_t merror{0};
+//     uint8_t correct{0};
+// };
+struct OutputState {
+    uint8_t mode{0};
+    float q{0.0f}, dq{0.0f}, tau{0.0f};
+    int temp{0};        // <-- 改成 int，和 MotorData 一致
+    int merror{0};      // <-- 改成 int
+    uint8_t correct{0};
+};
 
 class MotorHandler {
 public:
@@ -33,30 +42,53 @@ public:
         cmd_.q = cmd_.dq = cmd_.tau = 0;
     }
 
-    // 输入参数全部是"关节输出端"物理量：
-    //   q  [rad]，dq [rad/s]，tau [Nm]，kp [Nm/rad]，kd [Nm/(rad/s)]
-    void updateCommand(float kp, float kd, float q, float dq, float tau, uint8_t mode)
+    // ================================================================
+    // 修改：mode 默认 0，且 0 表示"保持当前模式"
+    // JointCmd 没有 mode 字段，ROS 侧传 0 时不能覆盖 FOC
+    // ================================================================
+    void updateCommand(float kp, float kd, float q, float dq, float tau, uint8_t mode = 0)
     {
         const float N = gear_ratio_;
 
-        // A1/B1电机专属的"magic number"，叠加在gear_ratio²换算之上
         cmd_.kp  = (kp / (N * N)) / 26.07f;
         cmd_.kd  = (kd / (N * N)) * 100.0f;
 
-        cmd_.q   = q  * N;     // output rad -> rotor rad（如果q本来就是弧度，不需要再乘PI/180）
-        cmd_.dq  = dq * N;     // output rad/s -> rotor rad/s
-        cmd_.tau = tau / N;    // output Nm -> rotor Nm
+        cmd_.q   = q  * N;
+        cmd_.dq  = dq * N;
+        cmd_.tau = tau / N;
 
-        cmd_.mode = mode;
+        if (mode != 0) {
+            cmd_.mode = mode;
+        }
     }
 
-    // 读反馈时的反向换算，同样不能漏
-    struct OutputState { float q, dq, tau; };
+    // ================================================================
+    // 修改：返回完整状态（含 temp/merror/correct）
+    // ================================================================
+    // OutputState getOutputState() const
+    // {
+    //     return {
+    //         data_.mode,
+    //         data_.q / gear_ratio_,
+    //         data_.dq / gear_ratio_,
+    //         data_.tau * gear_ratio_,
+    //         data_.temp,
+    //         data_.merror,
+    //         data_.correct
+    //     };
+    // }
     OutputState getOutputState() const
     {
-        return { data_.q / gear_ratio_, data_.dq / gear_ratio_, data_.tau * gear_ratio_ };
+        return {
+            data_.mode,
+            data_.q / gear_ratio_,
+            data_.dq / gear_ratio_,
+            data_.tau * gear_ratio_,
+            data_.temp,      // 现在类型匹配，不窄化
+            data_.merror,
+            data_.correct
+        };
     }
-
     std::string name_;
     MotorCmd cmd_;
     MotorData data_;
